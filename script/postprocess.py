@@ -2,12 +2,49 @@
 # -*- coding: utf-8 -*-
 
 """
-postprocess_fibonacci.py (fixed for CIF reference and robust residue numbering)
+postprocess_fibonacci.py
+------------------------
+
+Usage:
+  python postprocess_fibonacci.py input_dir output_dir
+      [--fibonacci]
+      [--N_fib 10000]
+      [--n_cpu 8]
+      [--select_by_iptm]
+      [--iptm_csv path/to/iptm.csv]
+      [--insulin_rmsd]
+      [--insulin_rmsd_cutoff 2.0]
+      [--contact]
+      [--contact_cutoff 5.0]
+      [--align_residues "A:all;B:all"]
+      [--cluster_by_fibonacci]
+      [--select_by_contact]
+      [--ref path/to/insulin_mc4r.pdb]
+
+Description:
+  Postprocess predicted insulin–MC4R complex structures.
+
+  Features:
+    1. (Optional) Align insulin chains (A/B) to reference insulin_mc4r.pdb.
+       Alignment/CA-RMSD use residues specified by --align_residues
+       (default: A:all;B:all)
+    2. (Optional, --fibonacci) Assign each structure to nearest Fibonacci direction.
+    3. (Optional, --insulin_rmsd) Compute CA-RMSD vs reference.
+    4. (Optional, --insulin_rmsd_cutoff X) Symlink RMSD < X to output_dir/rmsd_selected/.
+    5. (Optional, --contact) Compute minimal A+B–R centroid distance, output contact.csv,
+       and group results into folders per nearest residue.
+    6. (Optional, --contact_cutoff X) Within each residue folder, remove links
+       with min_distance_AB_to_R >= X, writing logs of kept/removed structures,
+       and output global contact_filter_summary.log.
+    7. (Optional, --select_by_iptm) Select top iPTM structure per Fibonacci index.
+    8. (Optional, --cluster_by_fibonacci) Cluster structures by Fibonacci index.
+    9. (Optional, --select_by_contact) Select contact-minimal structure per Fibonacci cluster.
 """
 
 import os
 import numpy as np
 import pandas as pd
+import shutil
 from Bio import PDB
 from pathlib import Path
 from multiprocessing import Pool, cpu_count
@@ -16,6 +53,11 @@ from multiprocessing import Pool, cpu_count
 # Alignment residue parsing
 # ------------------------------
 def parse_align_residues(spec: str):
+    """
+    Parse alignment residue specification like:
+      'A:2-8,13-19;B:9-19' or 'A:all;B:all'
+    -> {'A': [(2,8),(13,19)], 'B': [(9,19)]} or {'A': 'all', 'B': 'all'}
+    """
     mapping = {}
     for chain_block in spec.split(";"):
         chain_block = chain_block.strip()
@@ -50,121 +92,54 @@ def get_chain_centroid(structure, chain_id):
     coords = [atom.get_coord() for atom in structure[0][chain_id].get_atoms()]
     return np.mean(coords, axis=0)
 
-def get_insulin_chain_ids(structure):
+def get_subset_ca_atoms(structure, align_residues):
+    atoms = []
     model = structure[0]
-    chains = []
-    for ch in ("A", "B"):
-        if ch in model:
-            chains.append(ch)
-    if not chains:
-        # If no A/B, try to use the only chain present
-        all_chains = list(model.child_dict.keys())
-        if len(all_chains) == 1:
-            print(f"[INFO] No A/B chains, using single chain '{all_chains[0]}' as insulin.")
-            return all_chains
-        raise ValueError("No insulin chain found (A/B) and cannot auto-detect.")
-    return chains
-
-def get_common_subset_ca_atoms(ref_structure, target_structure, align_residues):
-    """Extract CA atoms from common chains with robust residue numbering."""
-    ref_model = ref_structure[0]
-    tgt_model = target_structure[0]
-
-    common_chains = set(ref_model.child_dict.keys()) & set(tgt_model.child_dict.keys())
-
-    ref_atoms = []
-    tgt_atoms = []
-
     for chain_id, ranges in align_residues.items():
-        if chain_id not in common_chains:
-            # Try to map if target has only one chain
-            if len(tgt_model.child_dict) == 1 and chain_id in ref_model:
-                only_tgt_chain = next(iter(tgt_model.child_dict.keys()))
-                print(f"[INFO] Chain '{chain_id}' not in target; using target chain '{only_tgt_chain}'.")
-                tgt_chain = tgt_model[only_tgt_chain]
-                ref_chain = ref_model[chain_id]
-            else:
-                continue
-        else:
-            ref_chain = ref_model[chain_id]
-            tgt_chain = tgt_model[chain_id]
-
-        # Collect CA atoms with integer residue numbers (ignore insertion codes)
-        ref_res = {}
-        for r in ref_chain:
-            if "CA" in r:
-                try:
-                    resid = int(r.id[1])  # force integer
-                    ref_res[resid] = r["CA"]
-                except (ValueError, TypeError):
-                    continue
-        tgt_res = {}
-        for r in tgt_chain:
-            if "CA" in r:
-                try:
-                    resid = int(r.id[1])
-                    tgt_res[resid] = r["CA"]
-                except (ValueError, TypeError):
-                    continue
-
-        common_resids = set(ref_res.keys()) & set(tgt_res.keys())
-        for resid in sorted(common_resids):
-            keep = False
-            if ranges == "all":
-                keep = True
-            else:
-                for start, end in ranges:
-                    if start <= resid <= end:
-                        keep = True
-                        break
-            if keep:
-                ref_atoms.append(ref_res[resid])
-                tgt_atoms.append(tgt_res[resid])
-
-    return ref_atoms, tgt_atoms
+        if chain_id not in model:
+            continue
+        for res in model[chain_id]:
+            rid = res.get_id()[1]
+            if "CA" in res:
+                if ranges == "all":
+                    atoms.append(res["CA"])
+                else:
+                    for start, end in ranges:
+                        if start <= rid <= end:
+                            atoms.append(res["CA"])
+                            break
+    return atoms
 
 def align_to_reference(ref_structure, target_structure, align_residues):
-    ref_atoms, tgt_atoms = get_common_subset_ca_atoms(ref_structure, target_structure, align_residues)
-    if len(ref_atoms) == 0:
-        raise ValueError("No common CA atoms found for alignment.")
+    ref_atoms = get_subset_ca_atoms(ref_structure, align_residues)
+    tgt_atoms = get_subset_ca_atoms(target_structure, align_residues)
+    n = min(len(ref_atoms), len(tgt_atoms))
+    if n == 0:
+        raise ValueError("No valid C-alpha atoms for alignment.")
     sup = PDB.Superimposer()
-    sup.set_atoms(ref_atoms, tgt_atoms)
+    sup.set_atoms(ref_atoms[:n], tgt_atoms[:n])
     sup.apply(target_structure.get_atoms())
-    return float(sup.rms)
+    return sup.rms
 
+# ------------------------------
+# Analysis helpers
+# ------------------------------
 def find_nearest_fibonacci(vec, fib_vectors):
-    """
-    Find the Fibonacci direction index with positive dot product (same hemisphere).
-    Returns 1-based index, or None if no positive dot product exists.
-    """
     vec = vec / np.linalg.norm(vec)
-    dots = fib_vectors @ vec
-    # Keep only indices with positive dot product (same direction)
-    positive_mask = dots > 0
-    if not np.any(positive_mask):
-        return None
-    # Among positive ones, choose the one with largest dot product (smallest angle)
-    idx = np.argmax(dots[positive_mask])
-    original_idx = np.where(positive_mask)[0][idx]
-    return original_idx + 1
+    idx = np.argmax(fib_vectors @ vec)
+    return idx + 1
 
 def compute_contact_info(structure):
-    model = structure[0]
-    if "R" not in model:
-        raise ValueError("Chain R not found.")
     centroid_R = get_chain_centroid(structure, "R")
-    insulin_chains = get_insulin_chain_ids(structure)
-    insulin_atoms = []
-    for ch in insulin_chains:
-        for atom in model[ch].get_atoms():
-            insulin_atoms.append((ch, atom.get_parent().id[1], atom.get_coord()))
-    if len(insulin_atoms) == 0:
-        return np.nan, None, None
-    coords = np.array([x[2] for x in insulin_atoms])
-    dists = np.linalg.norm(coords - centroid_R, axis=1)
-    idx = np.argmin(dists)
-    dist = float(dists[idx])
-    ch, res, _ = insulin_atoms[idx]
+    ab_atoms = []
+    for ch in ["A", "B"]:
+        for atom in structure[0][ch].get_atoms():
+            ab_atoms.append((ch, atom.get_parent().id[1], atom.get_coord()))
+    ab_coords = np.array([x[2] for x in ab_atoms])
+    dists = np.linalg.norm(ab_coords - centroid_R, axis=1)
+    i = np.argmin(dists)
+    dist = dists[i]
+    ch, res, _ = ab_atoms[i]
     return dist, ch, res
 
 def safe_symlink(src, dst):
@@ -186,31 +161,22 @@ def process_single_structure(args):
     if do_rmsd and ref is not None and fpath.name != "insulin_mc4r.pdb":
         try:
             rmsd = align_to_reference(ref, s, align_residues)
-        except Exception as e:
-            print(f"[WARN] RMSD alignment failed for {fpath.name}: {e}", flush=True)
+        except Exception:
             rmsd = np.nan
     elif do_rmsd:
         rmsd = 0.0
 
     fib_idx = None
     if do_fib and ref is not None:
-        insulin_chains = get_insulin_chain_ids(s)
-        if insulin_chains:
-            centroids = [get_chain_centroid(s, c) for c in insulin_chains]
-            cAB = np.mean(centroids, axis=0)
-            cR = get_chain_centroid(s, "R")
-            # Compute vector from insulin to R
-            vec = cR - cAB
-            fib_idx = find_nearest_fibonacci(vec, fib_vecs)
-            if fib_idx is None:
-                print(f"[INFO] No positive dot product for {fpath.name}, skipping Fibonacci classification.", flush=True)
+        cAB = np.mean([get_chain_centroid(s, c) for c in ["A", "B"]], axis=0)
+        cR = get_chain_centroid(s, "R")
+        fib_idx = find_nearest_fibonacci(cR - cAB, fib_vecs)
 
     contact = None
     if do_contact:
         try:
             contact = compute_contact_info(s)
-        except Exception as e:
-            print(f"[WARN] Contact computation failed for {fpath.name}: {e}", flush=True)
+        except Exception:
             contact = (np.nan, None, None)
 
     return (fpath.name, fib_idx, rmsd, contact)
@@ -221,6 +187,7 @@ def process_single_structure(args):
 def filter_contact_sites(output_dir, contact_cutoff):
     log_lines = []
     total_checked, total_kept, total_removed = 0, 0, 0
+
     for site_dir in sorted(Path(output_dir).iterdir()):
         if not site_dir.is_dir():
             continue
@@ -230,6 +197,7 @@ def filter_contact_sites(output_dir, contact_cutoff):
         df = pd.read_csv(site_csv)
         kept = df[df["min_distance_AB_to_R"] < contact_cutoff]
         removed = df[df["min_distance_AB_to_R"] >= contact_cutoff]
+
         log_path = site_dir / "filter_log.txt"
         with open(log_path, "w") as logf:
             logf.write(f"Contact cutoff = {contact_cutoff}\n")
@@ -240,14 +208,17 @@ def filter_contact_sites(output_dir, contact_cutoff):
             logf.write(f"\nRemoved ({len(removed)}):\n")
             for s in removed["structure"]:
                 logf.write(f"  {s}\n")
+
         for s in removed["structure"]:
             f = site_dir / s
             if f.exists() and os.path.islink(f):
                 f.unlink()
+
         log_lines.append(f"{site_dir.name}: checked {len(df)}, kept {len(kept)}, removed {len(removed)}")
         total_checked += len(df)
         total_kept += len(kept)
         total_removed += len(removed)
+
     summary = Path(output_dir) / "contact_filter_summary.log"
     with open(summary, "w") as f:
         f.write(f"Contact cutoff = {contact_cutoff}\n\n")
@@ -256,43 +227,55 @@ def filter_contact_sites(output_dir, contact_cutoff):
         f.write(f"Total checked: {total_checked}\n")
         f.write(f"Total kept:    {total_kept}\n")
         f.write(f"Total removed: {total_removed}\n")
+
     print(f"[INFO] Contact filtering done. Summary saved to {summary}")
 
 # ------------------------------
-# Optional: select top-iPTM per Fibonacci index
+# Optional: select top-iPTM structure per Fibonacci index (symlink)
 # ------------------------------
 def select_top_iptm_per_fib(input_dir, output_dir, iptm_csv_path=None):
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
     pdb_to_fib_path = output_dir / "pdb_to_fib.csv"
+
     if not pdb_to_fib_path.exists():
         print("[WARN] pdb_to_fib.csv not found; skip selection.")
         return
+
     print("Loading pdb_to_fib.csv ...")
     df_fib = pd.read_csv(pdb_to_fib_path)
+
     if iptm_csv_path is None:
         iptm_files = list(input_dir.glob("iptm_*.csv"))
         if len(iptm_files) == 0:
             print("[WARN] No iptm_*.csv found; skip selection.")
             return
         iptm_csv_path = iptm_files[0]
+
     df_iptm = pd.read_csv(iptm_csv_path, sep=None, engine='python')
     required_cols = {"basename", "iptm"}
     if not required_cols.issubset(df_iptm.columns):
         print(f"[ERROR] iptm file {iptm_csv_path} missing required columns: {required_cols}")
         return
+
     df_fib["basename"] = df_fib["structure"].str.replace(r"\.cif$", "", regex=True)
     df = df_fib.merge(df_iptm, on="basename", how="left")
     df = df.dropna(subset=["iptm"])
+
     if df.empty:
         print("[WARN] No matching CIFs found between pdb_to_fib.csv and iPTM CSV.")
         return
-    selected = (df[df["structure"].str.endswith(".cif")]
-                .sort_values(["fibonacci_index", "iptm"], ascending=[True, False])
-                .groupby("fibonacci_index", as_index=False)
-                .first())
+
+    selected = (
+        df[df["structure"].str.endswith(".cif")]
+        .sort_values(["fibonacci_index", "iptm"], ascending=[True, False])
+        .groupby("fibonacci_index", as_index=False)
+        .first()
+    )
+
     sel_dir = output_dir / "selected"
     sel_dir.mkdir(parents=True, exist_ok=True)
+
     for _, row in selected.iterrows():
         src = input_dir / row["structure"]
         dst = sel_dir / row["structure"]
@@ -302,44 +285,60 @@ def select_top_iptm_per_fib(input_dir, output_dir, iptm_csv_path=None):
             os.symlink(src.resolve(), dst)
         else:
             print(f"[WARN] Missing CIF file: {src}")
+
     summary_path = sel_dir / "selected_summary.csv"
     selected["cif_link"] = (sel_dir / selected["structure"]).astype(str)
     selected[["structure", "fibonacci_index", "iptm", "cif_link"]].to_csv(summary_path, index=False)
+
     print(f"Selected {len(selected)} CIFs with highest iPTM per Fibonacci index (symlinked).")
     print(f"Symlinks saved in: {sel_dir}")
     print(f"Summary CSV saved to: {summary_path}")
 
 # ------------------------------
-# Select contact-minimal structure per Fibonacci cluster
+# Select contact-minimal structure per Fibonacci cluster (output to output_dir/selected)
 # ------------------------------
 def select_contact_minimal(output_dir, input_dir=None):
+    """
+    Select contact-minimal structure per Fibonacci cluster and create symlinks 
+    in output_dir/selected/ folder, linking directly to original structure files.
+    """
     output_dir = Path(output_dir)
     input_dir = Path(input_dir) if input_dir else output_dir.parent
+    
     fib_csv = output_dir / "pdb_to_fib.csv"
     if not fib_csv.exists():
         print(f"[WARN] {fib_csv} not found; skipping contact selection.")
         return
+
     df_fib = pd.read_csv(fib_csv)
     print(f"[INFO] Found {len(df_fib)} structures for contact selection")
+
+    # Create selected directory in output_dir
     sel_dir = output_dir / "selected"
     sel_dir.mkdir(parents=True, exist_ok=True)
+
     all_log_rows = []
     total_clusters = 0
     total_selected = 0
+
     for fib_idx, group in df_fib.groupby("fibonacci_index"):
         if group.empty:
             continue
         total_clusters += 1
+
         min_dist = float("inf")
         best_file = None
         best_structure_name = None
         cluster_log_rows = []
+
         print(f"[INFO] Processing Fibonacci index {fib_idx} with {len(group)} structures for contact selection")
+
         for row in group.itertuples():
             src = input_dir / row.structure
             if not src.exists():
                 print(f"[WARN] File not found: {src}")
                 continue
+            
             parser = PDB.PDBParser(QUIET=True) if src.suffix == ".pdb" else PDB.MMCIFParser(QUIET=True)
             try:
                 struct = parser.get_structure(src.stem, str(src))
@@ -348,18 +347,25 @@ def select_contact_minimal(output_dir, input_dir=None):
                     "structure": row.structure,
                     "fibonacci_index": fib_idx,
                     "min_distance_AB_to_R": dist,
-                    "nearest_site": f"{ch}{int(res)}" if (ch and res) else None
+                    "nearest_site": f"{ch}{int(res)}" if ch and res else None
                 })
+                
                 if dist < min_dist:
                     min_dist = dist
                     best_file = src
                     best_structure_name = row.structure
+                    
                 print(f"  {row.structure}: contact distance = {dist:.3f} Å")
+                
             except Exception as e:
                 print(f"[ERROR] Failed to process {src}: {e}")
                 continue
+
+        # 标记 cluster 内最小
         for r in cluster_log_rows:
             r["is_min_in_cluster"] = (r["min_distance_AB_to_R"] == min_dist)
+
+        # Create symlink to the contact-minimal structure in selected folder
         if best_file and best_structure_name:
             dst = sel_dir / best_structure_name
             try:
@@ -370,7 +376,10 @@ def select_contact_minimal(output_dir, input_dir=None):
                 print(f"[ERROR] Failed to create symlink for {best_file} to {dst}: {e}")
         else:
             print(f"[WARN] No valid structure found for Fibonacci index {fib_idx}")
+
         all_log_rows.extend(cluster_log_rows)
+
+    # 保存全局 contact log CSV
     if all_log_rows:
         log_csv = sel_dir / "selected_contact_log.csv"
         log_df = pd.DataFrame(all_log_rows)
@@ -378,28 +387,42 @@ def select_contact_minimal(output_dir, input_dir=None):
         log_df.to_csv(log_csv, index=False)
         print(f"[INFO] Contact log saved to {log_csv}")
         print(f"[INFO] Selected {total_selected} structures out of {total_clusters} clusters")
+
     print(f"[INFO] Contact-minimal structures selected and symlinked to {sel_dir}")
 
 # ------------------------------
 # Cluster by Fibonacci index
 # ------------------------------
 def cluster_by_fibonacci(output_dir, cluster_dir=None, input_dir=None):
+    """
+    Cluster structures by Fibonacci index.
+    Symlinks always point to the original files in input_dir.
+    """
     output_dir = Path(output_dir)
     input_dir = Path(input_dir) if input_dir else output_dir.parent
     cluster_dir = Path(cluster_dir) if cluster_dir else output_dir / "cluster"
     cluster_dir.mkdir(parents=True, exist_ok=True)
+
     fib_csv = output_dir / "pdb_to_fib.csv"
     if not fib_csv.exists():
         print(f"[WARN] {fib_csv} not found; skipping clustering.")
         return
+
     df_fib = pd.read_csv(fib_csv)
     print(f"[INFO] Found {len(df_fib)} structures for clustering")
+
+    total_clusters = 0
+
     for fib_idx, group in df_fib.groupby("fibonacci_index"):
         if group.empty:
             continue
+        total_clusters += 1
         idx_dir = cluster_dir / str(fib_idx)
         idx_dir.mkdir(exist_ok=True)
+
         print(f"[INFO] Processing Fibonacci index {fib_idx} with {len(group)} structures")
+
+        # 在 cluster 内 symlink 所有文件
         for row in group.itertuples():
             src = input_dir / row.structure
             if src.exists():
@@ -407,6 +430,7 @@ def cluster_by_fibonacci(output_dir, cluster_dir=None, input_dir=None):
                 if dst.exists():
                     dst.unlink()
                 os.symlink(src.resolve(), dst)
+
     print(f"[INFO] Structures clustered by Fibonacci index in {cluster_dir}")
 
 # ------------------------------
@@ -424,20 +448,15 @@ def process_structure_folder(input_dir, output_dir, N_fib=10000, n_cpu=None,
 
     ref = None
     if compute_rmsd or compute_fib:
+        # 确定参考结构路径
         if ref_path is None:
             ref_path = input_dir / "insulin_mc4r.pdb"
         else:
             ref_path = Path(ref_path)
+            
         if not ref_path.exists():
             raise FileNotFoundError(f"Missing reference structure: {ref_path}")
-
-        # Choose parser based on file extension
-        if ref_path.suffix.lower() == ".pdb":
-            ref_parser = PDB.PDBParser(QUIET=True)
-        else:  # .cif or others
-            ref_parser = PDB.MMCIFParser(QUIET=True)
-        ref = ref_parser.get_structure("ref", str(ref_path))
-        print(f"[INFO] Loaded reference structure from {ref_path}")
+        ref = PDB.PDBParser(QUIET=True).get_structure("ref", str(ref_path))
 
     files = [f for f in input_dir.iterdir() if f.suffix.lower() in [".pdb", ".cif"]]
     fib_vecs = fibonacci_sphere_vectors(N_fib) if compute_fib else None
@@ -451,10 +470,11 @@ def process_structure_folder(input_dir, output_dir, N_fib=10000, n_cpu=None,
     # --- Contact ---
     if compute_contact:
         df_contact = pd.DataFrame([
-            (f, dist, f"{ch}{int(res)}" if (ch and res) else None)
+            (f, dist, f"{ch}{int(res)}" if ch and res else None)
             for f, _, _, (dist, ch, res) in results if dist is not None
         ], columns=["structure", "min_distance_AB_to_R", "nearest_site"])
         df_contact.to_csv(output_dir / "contact.csv", index=False)
+
         for site, group in df_contact.groupby("nearest_site"):
             if pd.isna(site):
                 continue
@@ -467,6 +487,7 @@ def process_structure_folder(input_dir, output_dir, N_fib=10000, n_cpu=None,
                 dst = sdir / row["structure"]
                 if src.exists():
                     safe_symlink(src, dst)
+
         if contact_cutoff is not None:
             filter_contact_sites(output_dir, contact_cutoff)
 
@@ -531,11 +552,20 @@ if __name__ == "__main__":
     parser.add_argument("--insulin_rmsd", action="store_true")
     parser.add_argument("--insulin_rmsd_cutoff", type=float, default=None)
     parser.add_argument("--contact", action="store_true")
-    parser.add_argument("--contact_cutoff", type=float, default=None)
-    parser.add_argument("--align_residues", type=str, default="A:all;B:all")
-    parser.add_argument("--cluster_by_fibonacci", action="store_true")
-    parser.add_argument("--select_by_contact", action="store_true")
-    parser.add_argument("--ref", default=None)
+    parser.add_argument("--contact_cutoff", type=float, default=None,
+                        help="Filter contacts within each residue folder (remove >= cutoff)")
+    parser.add_argument(
+        "--align_residues",
+        type=str,
+        default="A:all;B:all",
+        help="Residue ranges for alignment (e.g. 'A:2-8,13-19;B:9-19' or 'A:all;B:all')"
+    )
+    parser.add_argument("--cluster_by_fibonacci", action="store_true",
+                        help="Cluster structures by Fibonacci index")
+    parser.add_argument("--select_by_contact", action="store_true",
+                        help="Select contact-minimal structure per Fibonacci cluster")
+    parser.add_argument("--ref", default=None,
+                        help="Path to reference structure (default: input_dir/insulin_mc4r.pdb)")
     args = parser.parse_args()
 
     align_residues = parse_align_residues(args.align_residues)
